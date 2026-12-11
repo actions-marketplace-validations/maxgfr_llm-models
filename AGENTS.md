@@ -78,8 +78,12 @@ From `packages/llm-models`:
   - `clients/speech.ts` - speech lists: AI Gateway (no music/sound effects), fal.ai text-to-speech, ElevenLabs models + voices (key, `xi-api-key` header)
   - `schemas/image.ts`, `schemas/speech.ts` - Zod schemas of those lists
   - `functions/normalize.ts` - Cross-source normalization + merge into UnifiedModel (exact, then loose 1:1 ids)
-  - `functions/resolve.ts` - resolveModel (endpoint/provider-scoped lookup); findModel (lookup for info/compare/cost)
-  - `functions/latest.ts` - latestModels/pickTiers: newest flagship + fast model per tier for an endpoint
+  - `functions/resolve.ts` - resolveModel (endpoint/provider-scoped lookup); findModel (lookup for info/compare/cost);
+    providersForEndpoint (host + path ranking; on a tie, a plan sibling such as `zai-coding-plan` goes before
+    `zai` when the endpoint path has an `anthropic` or `coding` segment — shared by `resolve` and `latest`)
+  - `functions/latest.ts` - latestModels/pickTiers: newest flagship + fast model per tier for an endpoint;
+    `EXCLUDED_TOKENS` keeps specialised variants (`-legal`, `-healthcare`, `-search`…) out of every tier, and a fast
+    pick's family may only add fast tokens to the flagship's
   - `functions/fields.ts` - readField/formatFields: dotted-path `--field` extraction
   - `functions/search.ts` - filterModels, sortModels, findModels
   - `functions/compare.ts` - compareModels (side-by-side)
@@ -111,13 +115,15 @@ From `packages/llm-models`:
 
 ## llm-connect (`packages/llm-connect`)
 Bring-your-own-key LLM settings for web apps, on top of the AI SDK (`ai` v7, `@ai-sdk/*` v4,
-`@ai-sdk/openai-compatible` v3, all optional peers) and `llm-models/catalog`.
+`@ai-sdk/openai-compatible` v3, `webslm` >=0.1 <1, all optional peers) and `llm-models/catalog`.
 - `src/registry.ts` - provider registry (`registerProvider`, `fromSDK`, npm aliases → short names)
 - `src/model.ts` - `createModel` (sync, registered providers) / `loadModel` (imports a built-in provider on demand)
 - `src/providers/*.ts` - one module per built-in SDK (`factory`, `register()`), plus `all.ts`; entry `llm-connect/providers/*`
 - `src/connection.ts` - `testConnection` (`models` by default, free; `generate`; `auto`: models, then a generation only when there is no list), `listEndpointModels`; never throws on a failed connection
 - `src/settings.ts` - `LlmSettings`, `LlmDraft`, `isConfigured` (custom endpoint needs a model), `canSave`, `endpointProblem` / `validateEndpoint` (https, or http on loopback only), `ENDPOINT_PRESETS`
-- `src/provider-kind.ts` - which wire protocol a provider speaks (Anthropic, OpenAI Responses, Gemini, OpenAI-compatible)
+- `src/provider-kind.ts` - which wire protocol a provider speaks (Anthropic, OpenAI Responses, Gemini, OpenAI-compatible, or none for `webslm`)
+- `src/webslm.ts` - webslm, models run in the page: `isWebslm` (settings with `providerNpm: "webslm"`), `webslmCatalogProvider` (webslm's curated list as a `SlimProvider`), `searchWebslmModels` (its Hugging Face search, supported and ungated only), `isWebslmModel`; `webslm/ai-sdk` imported on use only
+- `src/providers/webslm.ts` - entry `llm-connect/providers/webslm`: webslm's AI SDK provider (`register(options?)` takes its `loadOptions`/`engine`); not part of `providers/all`; imports `webslm/ai-sdk` as a namespace read on use, so Vite's stand-in for a missing optional peer still builds (issue #60)
 - `src/effort.ts` - reasoning-effort levels per model from the makers' docs (Claude 4.7+/5 `low`..`max` incl. `xhigh`, OpenAI `reasoning.effort`, Gemini levels or budgets); none for undocumented models
 - `src/capabilities.ts` - capability resolution: pinned Claude table, then the catalog entry, then user overrides; cautious defaults
 - `src/call.ts` - `callOptions` (provider options to spread into `streamText`/`generateText`: adaptive thinking + summarized display, Responses `store: false` + encrypted reasoning, Gemini thought summaries), `callProblem` (checks before any call), `stopReasonOf`, `refusalOf`
@@ -125,10 +131,14 @@ Bring-your-own-key LLM settings for web apps, on top of the AI SDK (`ai` v7, `@a
 - `src/errors.ts` - `describeError`: code, status, retryable, provider message with the key masked; `auth-or-network` for an unreadable failure
 - `src/fetch.ts` - `guardedFetch` used by every built-in model: drops the SDK user-agent, Anthropic's browser header only to api.anthropic.com, `strictHeaders`, gateway errors sent as 200 JSON turned into their status; apps may pass their own `fetch`
 - `src/language.ts` - `RESPONSE_LANGUAGES` (16, stored as codes), `languageName`, `toLanguageCode`, `browserLanguage`
-- `src/storage.ts` - `SettingsStorage` interface and `webStorage` (key in clear: compatibility only)
-- `src/secure-storage.ts` - `secureStorage`: prefs in localStorage, key AES-GCM encrypted under a non-extractable CryptoKey in IndexedDB (ciphertext in IndexedDB when remembered, sessionStorage otherwise)
-- `src/key-vault.ts` - `createKeyVault`: several secrets by name, AES-GCM under a random vault key wrapped by a passphrase key (PBKDF2-SHA256 600k + HKDF, or a `kdf` hook such as Argon2id), HMAC check for a wrong passphrase, AAD = format + vault id + name; `lock`/`autoLockMs`, `changePassphrase` (rewrap only), `rememberOnDevice` (device-key copy), `reset` = `destroy` (no passphrase); memory fallback without IndexedDB/WebCrypto
-- `src/vault-storage.ts` - `vaultStorage` (`SettingsStorage` over a vault, key per provider, empty while locked), `migrateToVault` (from secureStorage/webStorage, erases the old copy)
+- `src/storage.ts` - `SettingsStorage` interface and `webStorage` (key in clear: `@deprecated`, a migration source only; removal is a major)
+- `src/pqbox.ts` - every label (`LABELS`, `<app>/v<N>/<purpose>`), format version (`SEALED_FORMAT_VERSION` 3, `VAULT_FORMAT_VERSION` 2) and Argon2id cost (`VAULT_ARGON2ID`, 64 MiB/t=3/p=1) of llm-connect, `ctx` (pqbox's context encoding), `versioned`, `loadPqbox` (imported on first use, retried after a failure). Every cryptographic operation goes through pqbox and follows its docs/INTEGRATION.md: version byte first in every stored blob, unknown versions refused, costs never read from storage
+- `src/sealed-store.ts` - `sealedStore` (also entry `llm-connect/sealed-store`): values `0x03 ‖ pqbox XChaCha20-Poly1305` under a random 256-bit key stored as `0x03 ‖ key` in IndexedDB, AAD `ctx("llm-connect/v3/sealed-value", name)`; another version byte rejects with `SealedStoreError` `unsupported` (never read as absent) and `set` never overwrites it (check and put in one transaction)
+- `src/secure-storage.ts` - `secureStorage`: prefs in localStorage, key sealed by `sealedStore` (ciphertext in IndexedDB when remembered, sessionStorage otherwise); a key of another format rejects `load`/`save` with `unsupported`, only `clear()` removes it
+- `src/key-vault.ts` - `createKeyVault`: several secrets by name, blobs `0x02 ‖ …` (header: id, salt, HMAC check, wrapped key; secrets; device copy), pqbox XChaCha20-Poly1305 under a random vault key wrapped by a passphrase key (pqbox `passwordDeriveKey` with `VAULT_ARGON2ID` + HKDF-SHA256), HMAC-SHA256 check for a wrong passphrase, `unsupported` for any other version (2.11's AES-GCM vaults included); `lock`/`autoLockMs` (wipes the key), `changePassphrase` (rewrap only), `rememberOnDevice` (random device key copy), `reset` = `destroy` (no passphrase); memory fallback without IndexedDB/WebAssembly
+- `src/argon2.ts` - `deriveVaultKey`: the vault's Argon2id in a module Web Worker on a page's main thread (`new Worker(new URL("./argon2-worker.js", import.meta.url), { type: "module" })`, one per derivation, terminated after), inline elsewhere or when the worker fails/times out; `argon2Worker` option of `createKeyVault`
+- `src/argon2-worker.ts` - the worker script: `{ password, salt }` in, `{ ok, key }` out, costs fixed to `VAULT_ARGON2ID`
+- `src/vault-storage.ts` - `vaultStorage` (`SettingsStorage` over a vault, key per provider, empty while locked, `unsupported` records never overwritten), `migrateToVault` (from secureStorage/webStorage; erases the old copy only once the key reads back from a persistent vault, keeps it when `vault.persistent` is false)
 - `src/catalog-client.ts` - `liveCatalog` (lazy `llm-models/browser` build through `cachedFetch`, static fallback), `loadCatalog` (one shared request per URL, forgotten on failure), `splitProviders`, `providerMeta`, `DEFAULT_RECOMMENDED`
 - `src/http-cache.ts` - `cachedFetch`: GET responses in Cache Storage keyed by URL (1 h TTL, ETag revalidation on the page's origin, stale copy on network failure); plain fetch without Cache Storage; no Node APIs
 - `src/store.ts` - `createLlmSettingsStore`: framework-free state + actions, Svelte store contract
@@ -153,6 +163,10 @@ Conventions:
 - npm must never reinstall the workspace (`NPM_CONFIG_WORKSPACES_UPDATE=false` in `publish.yml`):
   it rejects the `workspace:` protocol and the bun-installed tree
 - Tests: `bun test` in the package; React hooks under happy-dom (`react.test.ts`), IndexedDB from `fake-indexeddb`, Cache Storage from `__tests__/fake-cache-storage.ts`
+- `webslm-package.test.ts` runs against the real `webslm` package (skipped when it is not installed);
+  its model test needs `WEBSLM_CHECKPOINT`, a folder holding HuggingFaceTB/SmolLM2-135M-Instruct. To try
+  an unpublished webslm build: `pnpm pack` in webslm's `packages/webslm`, then unpack the tarball into
+  `packages/llm-connect/node_modules/webslm` (`tar -xzf webslm-*.tgz -C node_modules/webslm --strip-components=1`)
 
 ## Release recovery
 If `publish.yml` fails after semantic-release pushed the release commit and tag (for instance GitHub

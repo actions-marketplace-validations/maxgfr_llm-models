@@ -1,4 +1,4 @@
-import { type SealedRecord, sealedStore } from "./sealed-store.js";
+import { sealedStore } from "./sealed-store.js";
 import { isConfigured } from "./settings.js";
 import {
   readPrefs,
@@ -26,25 +26,33 @@ function toBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
-function fromBase64(text: string): Uint8Array<ArrayBuffer> {
+function fromBase64(text: string): Uint8Array {
   const binary = atob(text);
-  const bytes = new Uint8Array(new ArrayBuffer(binary.length));
+  const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
   return bytes;
 }
 
 /**
  * Preferences in localStorage; the API key never in clear text anywhere. It is
- * encrypted with AES-GCM under a non-extractable CryptoKey kept in IndexedDB,
- * with a fresh IV on every save. A remembered key's ciphertext goes to
- * IndexedDB; otherwise to sessionStorage, so it survives a reload and goes
- * away with the tab. A dump of browser storage only yields opaque bytes.
+ * encrypted with XChaCha20-Poly1305 (pqbox) under a random 256-bit key kept in
+ * IndexedDB, with a fresh nonce on every save (see `sealedStore`). A remembered
+ * key's ciphertext goes to IndexedDB; otherwise to sessionStorage, so it
+ * survives a reload and goes away with the tab.
  *
- * Without IndexedDB or WebCrypto (some private modes), the key stays in memory
- * for the page. Every access is guarded.
+ * Without IndexedDB or WebAssembly (some private modes, a CSP without
+ * `'wasm-unsafe-eval'`), the key stays in memory for the page. Every access is
+ * guarded.
  *
- * Code running inside the page (an XSS) can still have the browser decrypt:
- * the Content-Security-Policy is what protects against that.
+ * The encryption key sits in the same browser profile: code running inside the
+ * page (an XSS) can read it and decrypt, and so can whoever copies the whole
+ * profile. The Content-Security-Policy is what protects against the first; a
+ * passphrase (`createKeyVault`) against both.
+ *
+ * A key stored in a format this version does not read (another version byte,
+ * from a newer llm-connect) is not taken for an absent one: `load`, `loadDraft`
+ * and `save` reject with a `SealedStoreError` whose code is `unsupported`, and
+ * nothing overwrites or deletes it but `clear()`.
  */
 export function secureStorage<E extends object = object>({
   prefsKey,
@@ -55,16 +63,23 @@ export function secureStorage<E extends object = object>({
   let memoryKey: string | null = null;
   const sealed = sealedStore({ dbName });
 
-  function sessionSecret(): SealedRecord | undefined {
+  function sessionSecret(): unknown {
     const raw = readWeb("sessionStorage", sessionKey);
     if (!raw) return undefined;
+    // Historical tab-only copies were JSON with base64 fields. Preserve their exact version;
+    // new copies are a versioned PQBox record encoded as base64.
     try {
-      const { v, iv, ciphertext } = JSON.parse(raw) as { v?: 2; iv: string; ciphertext: string };
-      return {
-        ...(v === 2 ? { v } : {}),
-        iv: fromBase64(iv),
-        ciphertext: fromBase64(ciphertext).buffer,
-      };
+      if (raw.startsWith("{")) {
+        const legacy = JSON.parse(raw) as { v?: unknown; iv?: unknown; ciphertext?: unknown };
+        if (typeof legacy.iv !== "string" || typeof legacy.ciphertext !== "string")
+          return undefined;
+        return {
+          ...(legacy.v !== undefined ? { v: legacy.v } : {}),
+          iv: fromBase64(legacy.iv),
+          ciphertext: fromBase64(legacy.ciphertext).buffer,
+        };
+      }
+      return fromBase64(raw);
     } catch {
       return undefined;
     }
@@ -72,31 +87,50 @@ export function secureStorage<E extends object = object>({
 
   async function readKey(rememberKey: boolean): Promise<string> {
     if (!sealed.available) return "";
+    // A record of another format rejects (SealedStoreError "unsupported") rather than read as absent
+    const previous = readWeb("sessionStorage", sessionKey);
     const key = rememberKey
       ? await sealed.get(API_KEY_ID)
       : await sealed.unseal(API_KEY_ID, sessionSecret());
-    // Tampered or undecryptable (the CryptoKey was cleared): ask for the key again
+    if (!rememberKey && key !== null && previous?.startsWith("{")) {
+      try {
+        const upgraded = toBase64(await sealed.seal(API_KEY_ID, key));
+        // Do not replace a copy that changed across the asynchronous sealing step.
+        if (readWeb("sessionStorage", sessionKey) === previous)
+          writeWeb("sessionStorage", sessionKey, upgraded);
+      } catch {
+        // The old authenticated copy is still there; retry next load.
+      }
+    }
+    // Tampered or undecryptable (the encryption key was cleared): ask for the key again
     return key ?? "";
+  }
+
+  /** Rejects with `unsupported` when either copy of the key is of another format, before any write. */
+  async function refuseForeignKey(): Promise<void> {
+    if (!sealed.available) return;
+    await sealed.get(API_KEY_ID);
+    await sealed.unseal(API_KEY_ID, sessionSecret());
   }
 
   /** Whether the key will survive a reload (no key to keep counts as kept). */
   async function writeKey(apiKey: string, rememberKey: boolean): Promise<boolean> {
-    removeWeb("sessionStorage", sessionKey);
     if (!sealed.available) return !apiKey;
-    if (!apiKey || !rememberKey) await sealed.delete(API_KEY_ID);
-    if (!apiKey) return true;
-    if (rememberKey) return sealed.set(API_KEY_ID, apiKey);
+    if (!apiKey) {
+      await sealed.delete(API_KEY_ID);
+      removeWeb("sessionStorage", sessionKey);
+      return true;
+    }
+    if (rememberKey) {
+      const saved = await sealed.set(API_KEY_ID, apiKey);
+      if (saved) removeWeb("sessionStorage", sessionKey);
+      return saved;
+    }
     try {
       const secret = await sealed.seal(API_KEY_ID, apiKey);
-      return writeWeb(
-        "sessionStorage",
-        sessionKey,
-        JSON.stringify({
-          v: secret.v,
-          iv: toBase64(secret.iv),
-          ciphertext: toBase64(new Uint8Array(secret.ciphertext)),
-        }),
-      );
+      const saved = writeWeb("sessionStorage", sessionKey, toBase64(secret));
+      if (saved) await sealed.delete(API_KEY_ID);
+      return saved;
     } catch {
       // IndexedDB blocked or full: the key lasts for this page
       return false;
@@ -117,10 +151,16 @@ export function secureStorage<E extends object = object>({
       return isConfigured(draft) ? draft : null;
     },
     async save(settings, { rememberKey }) {
+      await refuseForeignKey();
       const { apiKey, ...prefs } = settings;
+      const previous = readWeb("localStorage", prefsKey);
       const stored = writeWeb("localStorage", prefsKey, JSON.stringify({ ...prefs, rememberKey }));
       memoryKey = apiKey;
-      return (await writeKey(apiKey, rememberKey)) && stored;
+      if (!stored) return false;
+      const kept = await writeKey(apiKey, rememberKey);
+      // If replacement fails, preserve both the old secret and the preference that selects it.
+      if (!kept && previous !== null) writeWeb("localStorage", prefsKey, previous);
+      return kept;
     },
     async clear() {
       memoryKey = null;

@@ -2,6 +2,7 @@
 // No UI framework here (see llm-connect/react), and no SDK imported eagerly:
 // each one loads on demand (loadModel) or through llm-connect/providers/*.
 // Speech to text: `transcribe` with the provider's model, or llm-connect/whisper in the page.
+// webslm runs a model in the page, with no server and no key (providers/webslm, imported on use).
 
 export type { InputModality, SlimCatalog, SlimModel, SlimProvider } from "llm-models/catalog";
 export {
@@ -81,18 +82,13 @@ export {
   guardedFetch,
 } from "./fetch.js";
 export {
+  type Argon2WorkerOption,
   createKeyVault,
   type KeyVault,
   KeyVaultError,
   type KeyVaultErrorCode,
-  type KeyVaultKdf,
-  type KeyVaultKdfParams,
   type KeyVaultOptions,
   type KeyVaultState,
-  PBKDF2_DEFAULT_ITERATIONS,
-  PBKDF2_ITERATION_BOUNDS,
-  PBKDF2_KDF_ID,
-  pbkdf2Kdf,
   type UnlockOptions,
 } from "./key-vault.js";
 export {
@@ -104,6 +100,12 @@ export {
   toLanguageCode,
 } from "./language.js";
 export { createModel, loadModel, type ModelOptions, providerNameOf } from "./model.js";
+export {
+  LABELS,
+  SEALED_FORMAT_VERSION,
+  VAULT_ARGON2ID,
+  VAULT_FORMAT_VERSION,
+} from "./pqbox.js";
 export {
   anthropicBaseUrl,
   baseUrlOf,
@@ -127,8 +129,11 @@ export {
   resolveAlias,
 } from "./registry.js";
 export {
+  isSealedRecord,
   type SealedRecord,
   type SealedStore,
+  SealedStoreError,
+  type SealedStoreErrorCode,
   type SealedStoreOptions,
   SealedStoreUnavailable,
   sealedStore,
@@ -144,6 +149,7 @@ export {
   endpointProblem,
   isConfigured,
   isLoopbackHost,
+  isWebslmDraft,
   type LlmDraft,
   type LlmSettings,
   validateEndpoint,
@@ -195,3 +201,17 @@ export {
   vaultStorage,
 } from "./vault-storage.js";
 export { WEB_SEARCH_TOOL, type WebSearchOptions, webSearchTools } from "./web-search.js";
+export {
+  isWebslm,
+  isWebslmModel,
+  type SearchWebslmOptions,
+  searchWebslmModels,
+  WEBSLM_NPM,
+  WEBSLM_PROVIDER_ID,
+  WEBSLM_PROVIDER_NAME,
+  type WebslmCatalogOptions,
+  type WebslmLoadable,
+  type WebslmModule,
+  type WebslmProgress,
+  webslmCatalogProvider,
+} from "./webslm.js";
